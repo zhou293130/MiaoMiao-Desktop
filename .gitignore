@@ -1,0 +1,31 @@
+# Python bytecode
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+
+# Local environment configuration & secrets
+.env
+*.pem
+*.ppk
+*.key
+
+# SQLite databases
+saas_db.db
+saas_db.db-journal
+
+# Web caches, user runtime configs, and temp dirs
+.web_cache/
+debug_js_console.txt
+diagnose_log*.txt
+*.log
+logs/
+web_demo/generated/
+.desktop_pet.pid
+.fun_pet.pid
+meo_pet_config.json
+素材包_通义万相生成输入/
+
+# Backups
+backups/
+.codebase-memory/
