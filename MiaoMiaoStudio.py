@@ -629,17 +629,52 @@ def launch_fun_pet_process(real_project_dir: str) -> bool:
         return False
 
     pid_file = os.path.join(real_project_dir, ".fun_pet.pid")
-    if os.path.isfile(pid_file):
+    no_win = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
+    pids_to_kill = set()
+    # 精准查找之前残留的 meo_fun_pet.py Python 进程（穿透 .venv shim 外壳，绝不误杀其他进程或复用 PID）
+    found_via_cim = False
+    if sys.platform == "win32":
+        try:
+            ps_res = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    "Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'python*' -and $_.CommandLine -like '*meo_fun_pet.py*' } | Select-Object -ExpandProperty ProcessId",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=4,
+                check=False,
+                creationflags=no_win,
+            )
+            if ps_res.returncode == 0:
+                found_via_cim = True
+                for line in (ps_res.stdout or "").splitlines():
+                    line = line.strip()
+                    if line.isdigit():
+                        pid_val = int(line)
+                        if pid_val > 0 and pid_val != os.getpid():
+                            pids_to_kill.add(pid_val)
+        except Exception:
+            pass
+    if (not found_via_cim) and os.path.isfile(pid_file):
         try:
             old_pid = int(open(pid_file, "r", encoding="utf-8").read().strip())
-            if old_pid > 0:
-                subprocess.run(
-                    ["taskkill", "/F", "/PID", str(old_pid)],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    check=False,
-                    creationflags=subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0,
-                )
+            if old_pid > 0 and old_pid != os.getpid():
+                pids_to_kill.add(old_pid)
+        except Exception:
+            pass
+    for target_pid in pids_to_kill:
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(target_pid)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
+                creationflags=no_win,
+            )
         except Exception:
             pass
 

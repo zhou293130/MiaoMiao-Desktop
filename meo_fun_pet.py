@@ -1741,6 +1741,30 @@ def import_second_real_pet(source: Path, img_root: Path, pet_name: str) -> tuple
 # 7. 双猫同屏交接临时真动画窗（仅当存在第 2 只真动画猫时触发）
 # ============================================================
 
+def _ensure_win32_topmost(widget: QWidget | None) -> None:
+    """用 Win32 原生 SetWindowPos 轻量化保活置顶（绝不抢焦点，防止被 Windows 11 任务栏压到后面）。"""
+    if sys.platform != "win32" or widget is None:
+        return
+    try:
+        if not widget.isVisible():
+            return
+        hwnd = int(widget.winId())
+        if hwnd <= 0:
+            return
+        # HWND_TOPMOST = -1; SWP_NOSIZE(0x1) | SWP_NOMOVE(0x2) | SWP_NOACTIVATE(0x10) | SWP_NOOWNERZORDER(0x200)
+        ctypes.windll.user32.SetWindowPos(
+            wintypes.HWND(hwnd),
+            wintypes.HWND(-1),
+            0,
+            0,
+            0,
+            0,
+            0x0001 | 0x0002 | 0x0010 | 0x0200,
+        )
+    except Exception:
+        pass
+
+
 class PartnerRealCatWindow(QWidget):
     def __init__(self, assets: RealPetAssetLoader, pet_name: str, sprite_size: int):
         super().__init__(None)
@@ -1808,6 +1832,8 @@ class MeoMinimalPetWindow(QWidget):
         self._sprite_size_px: int = 208
         self._pad_x_px: int = 44
         self._pad_top_px: int = 20
+        self._win_w_px: int = 296
+        self._win_h_px: int = 228
 
         # 3 个爆款零成本动作状态：听歌摇头蹦迪 / 潜行飞扑抓鼠标 / 防偷窥捂脸不看(Ctrl+Shift+H)
         self._music_started_at: float = 0.0
@@ -1861,6 +1887,7 @@ class MeoMinimalPetWindow(QWidget):
         self._mouse_r_down: bool = False
         self._last_mouse_active_at: float = 0.0
         self._mouse_demo_until: float = 0.0
+        self._manual_action_until: float = 0.0
 
         # 洗牌袋防重复动作
         self._fun_bag: list[str] = []
@@ -1897,6 +1924,11 @@ class MeoMinimalPetWindow(QWidget):
         self._ai_timer.timeout.connect(self._on_ai_tick)
         self._ai_timer.start(900)
 
+        # Win11 任务栏置顶保活（不抢焦点；弹出菜单或弹窗时自动避让）
+        self._topmost_timer = QTimer(self)
+        self._topmost_timer.timeout.connect(self._on_topmost_tick)
+        self._topmost_timer.start(1200)
+
         # 启动时轻轻喵一声打招呼（有画面有真声，无文字弹窗）
         self.play_action("24", state="fun", duration=2.4, play_sound=True, max_sound_sec=2.3)
 
@@ -1909,9 +1941,74 @@ class MeoMinimalPetWindow(QWidget):
         return self._pad_x_px, self._pad_top_px
 
     def _floor_y(self) -> int:
-        # 让猫猫脚底紧贴任务栏上沿（256画布底部约留 10px 透明边距）
+        # 让猫猫脚底稳稳贴在任务栏上沿，绝不沉入任务栏区域（最多留 4px 透明边贴合）
         sr = self._screen_rect()
-        return sr.bottom() - self.height() + int(self._sprite_size_px * 0.05)
+        return sr.bottom() - self._win_h_px + 4
+
+    def _clamp_pos(self, x: int, y: int, sr: QRect | None = None) -> tuple[int, int]:
+        sr = sr or self._screen_rect()
+        min_x = sr.left() - self._pad_x_px
+        max_x = max(min_x, sr.right() - self._win_w_px + self._pad_x_px)
+        min_y = sr.top() - self._pad_top_px
+        max_y = max(min_y, self._floor_y())
+        return max(min_x, min(x, max_x)), max(min_y, min(y, max_y))
+
+    def _enforce_geometry_bounds(self, sr: QRect | None = None) -> None:
+        """每帧防越界与防跨屏异 DPI 尺寸畸变护栏：绝不允许沉到任务栏下方或卡在屏外。"""
+        if self.width() != self._win_w_px or self.height() != self._win_h_px:
+            self.resize(self._win_w_px, self._win_h_px)
+        if self.state in ("handover", "climb_left", "climb_right"):
+            return
+        sr = sr or self._screen_rect()
+        cx, cy = self._clamp_pos(self.x(), self.y(), sr)
+        if cx != self.x() or cy != self.y():
+            self.move(cx, cy)
+
+    def _on_topmost_tick(self) -> None:
+        if not self.isVisible() or self._dragging:
+            return
+        if QApplication.activePopupWidget() is not None or QApplication.activeModalWidget() is not None:
+            return
+        _ensure_win32_topmost(self)
+        if self._partner_win is not None and self._partner_win.isVisible():
+            _ensure_win32_topmost(self._partner_win)
+
+    def _cancel_handover(self) -> None:
+        """若交接班中途被新动作/召回打断，立刻清理临时伴侣猫窗并恢复满不透明度。"""
+        if self._partner_win is not None:
+            try:
+                self._partner_win.close()
+                self._partner_win.deleteLater()
+            except Exception:
+                pass
+            self._partner_win = None
+        if self.state == "handover":
+            self._handover_stage = ""
+            self._handover_tick = 0
+        if self.windowOpacity() < 0.99:
+            self.setWindowOpacity(1.0)
+
+    def recall_to_center(self) -> None:
+        """救命召回：无论猫猫卡在角落还是被窗口挡住，立刻拉回主屏底沿正中并置顶！"""
+        self._cancel_handover()
+        self._dragging = False
+        self._surface_top_y = None
+        self._clear_motion()
+        self.setWindowOpacity(1.0)
+        if self.width() != self._win_w_px or self.height() != self._win_h_px:
+            self.resize(self._win_w_px, self._win_h_px)
+        sr = self._screen_rect()
+        nx = sr.left() + (sr.width() - self._win_w_px) // 2
+        ny = self._floor_y()
+        self.move(nx, ny)
+        self.show()
+        self.raise_()
+        _ensure_win32_topmost(self)
+        self.play_action("24", state="fun", duration=2.4, flip_x=False, play_sound=True, max_sound_sec=2.2)
+        if self._persist_config:
+            self.store.data["pos_x"] = self.x()
+            self.store.data["pos_y"] = self.y()
+            self.store.save()
 
     def _apply_size(self, initial: bool = False) -> None:
         scale = int(self.store.data.get("scale_percent", 100)) / 100.0
@@ -1925,6 +2022,8 @@ class MeoMinimalPetWindow(QWidget):
         self._pad_top_px = pad_top
         win_w = sprite_size + pad_x * 2
         win_h = sprite_size + pad_top
+        self._win_w_px = win_w
+        self._win_h_px = win_h
         old_bottom = self.y() + self.height() if not initial else 0
         old_cx = self.x() + self.width() // 2 if not initial else 0
         self.resize(win_w, win_h)
@@ -1954,6 +2053,8 @@ class MeoMinimalPetWindow(QWidget):
             self.assets.reload()
             self.mouse_desk._parts_cache.clear()
             self._fun_bag.clear()
+            if hasattr(self, "tray"):
+                self._refresh_tray_menu()
 
     # ---------- 动作 ＋ 原声统一调度 ----------
 
@@ -2007,7 +2108,9 @@ class MeoMinimalPetWindow(QWidget):
 
     def trigger_music_dance(self, duration: float = 7.6) -> None:
         """① 🎧 听歌摇头蹦迪：有真生成戴耳机动作则播真动作，否则用 120BPM 超萌大眼戴耳机摇摆＋音符＋轻快电音！"""
+        self._cancel_handover()
         self._clear_motion()
+        self._enforce_geometry_bounds()
         self.sound.stop()
         self._typing_sound_playing = False
         now = time.monotonic()
@@ -2037,7 +2140,9 @@ class MeoMinimalPetWindow(QWidget):
 
     def trigger_stalk_cursor(self) -> None:
         """② 🐾 潜行飞扑抓鼠标：16 压低潜行瞄准 → 17_04 撒欢飞扑冲刺 → 抓到光标抬头喵叫＋心形庆祝！"""
+        self._cancel_handover()
         self._clear_motion()
+        self._enforce_geometry_bounds()
         self.sound.stop()
         self._typing_sound_playing = False
         now = time.monotonic()
@@ -2092,7 +2197,9 @@ class MeoMinimalPetWindow(QWidget):
             self.sound.stop()
             self.play_action("08_02", state="idle", duration=2.0, flip_x=False, play_sound=False)
             return
+        self._cancel_handover()
         self._clear_motion()
+        self._enforce_geometry_bounds()
         self.sound.stop()
         self._typing_sound_playing = False
         now = time.monotonic()
@@ -2123,7 +2230,9 @@ class MeoMinimalPetWindow(QWidget):
             random.shuffle(self._fun_bag)
 
         aid = self._fun_bag.pop()
+        self._cancel_handover()
         self._clear_motion()
+        self._enforce_geometry_bounds()
         self.play_action(aid, state="fun", duration=3.8, flip_x=False, play_sound=True, max_sound_sec=3.6)
 
     def _clear_motion(self) -> None:
@@ -2147,6 +2256,7 @@ class MeoMinimalPetWindow(QWidget):
         now = time.monotonic()
 
         if vks:
+            self._manual_action_until = 0.0
             self._last_typing_at = now
             self._recent_key_times.extend([now] * len(vks))
             self._recent_key_times = [t for t in self._recent_key_times if now - t <= 2.6]
@@ -2236,8 +2346,13 @@ class MeoMinimalPetWindow(QWidget):
 
         if active_mouse:
             self._last_mouse_active_at = now
-            # 切入「坐那用鼠标」状态（正在巡查/发呆/刚演完动作时立刻坐下跟你一起用鼠标！）
-            if self.state != "mouse_use" and (self.state in ("idle", "walk", "run", "stalk") or now >= self.state_until):
+            # 切入「坐那用鼠标」状态（正在自动巡查/发呆/刚演完动作时立刻坐下跟你一起用鼠标；
+            # 但绝不抢断用户刚从右键菜单手动点出的「任务栏小跑/潜行摇摆/任务栏漫步」等表演！）
+            if (
+                self.state != "mouse_use"
+                and now >= self._manual_action_until
+                and (self.state in ("idle", "walk", "run", "stalk") or now >= self.state_until)
+            ):
                 self._clear_motion()
                 if self._typing_sound_playing:
                     self.sound.stop()
@@ -2302,12 +2417,27 @@ class MeoMinimalPetWindow(QWidget):
             self._step_handover()
             return
 
-        if self._dragging:
-            return
-
         sr = self._screen_rect()
         floor_y = self._floor_y()
         pad_x = self._pad_x_px
+
+        if self._dragging:
+            # 防止拖动中途切窗/被拦截导致松手事件丢失、永久卡死在 drag 状态
+            u32 = self.key_poller._user32
+            if u32 is not None and not (u32.GetAsyncKeyState(0x01) & 0x8000):
+                self._dragging = False
+                self._enforce_geometry_bounds(sr)
+                if self.y() < floor_y - 6:
+                    self.vx, self.vy = 0.0, 1.0
+                    self.play_action("14_03", state="fall", play_sound=False)
+                else:
+                    self.move(self.x(), floor_y)
+                    self._clear_motion()
+                    self.play_action("08_02", state="idle", duration=2.0, flip_x=False, play_sound=False)
+            return
+
+        # 每帧硬护栏：防异 DPI 尺寸畸变 + 防任何状态沉入任务栏下方或移出屏幕可见区
+        self._enforce_geometry_bounds(sr)
 
         # ② 潜行飞扑抓鼠标物理推进
         if self.state == "stalk_cursor":
@@ -2516,19 +2646,26 @@ class MeoMinimalPetWindow(QWidget):
             return
 
         next_pet = target_pet if target_pet in others else others[0]
+        self._cancel_handover()
         self._clear_motion()
         self.state = "handover"
         self._handover_stage = "approach"
         self._handover_tick = 0
         self._handover_next_pet = next_pet
-        self._handover_home = QPoint(self.x(), self._floor_y())
-        self.move(self._handover_home)
-
         sr = self._screen_rect()
+        hx, hy = self._clamp_pos(self.x(), self._floor_y(), sr)
+        # 若太靠屏幕左沿，给接班猫留出左侧跑入空间
+        hx = max(sr.left() + int(self._sprite_size_px * 0.8), hx)
+        self._handover_home = QPoint(hx, hy)
+        self.move(self._handover_home)
+        self.setWindowOpacity(1.0)
+
         self._partner_win = PartnerRealCatWindow(self.assets, next_pet, self._sprite_size_px)
         self._partner_win.move(max(sr.left() - 20, self._handover_home.x() + self._pad_x_px - 340), self._handover_home.y() + self._pad_top_px)
         self._partner_win.set_pose("17_04", flip_x=True)
         self._partner_win.show()
+        _ensure_win32_topmost(self)
+        _ensure_win32_topmost(self._partner_win)
 
         self.play_action("05", state="handover", flip_x=False, play_sound=False)
         self.sound.play_action(next_pet, "17_04", max_seconds=1.6, force=True)
@@ -2536,8 +2673,10 @@ class MeoMinimalPetWindow(QWidget):
     def _step_handover(self) -> None:
         if self._partner_win is None:
             self.state = "idle"
+            self.setWindowOpacity(1.0)
             return
         self._handover_tick += 1
+        sr = self._screen_rect()
         partner_y = self._handover_home.y() + self._pad_top_px
         partner_home_x = self._handover_home.x() + self._pad_x_px
         if self._handover_stage == "approach":
@@ -2560,18 +2699,32 @@ class MeoMinimalPetWindow(QWidget):
                 self._partner_win.set_pose("15_03", flip_x=True)
                 self.play_action("17_04", state="handover", flip_x=True, play_sound=True, max_sound_sec=1.5)
         elif self._handover_stage == "leave":
-            self.move(self.x() + 14, self._handover_home.y())
+            # 退场滑行严格锁在主屏右沿内并丝滑淡出，严禁冲进右侧 125% DPI 副屏触发 WM_DPICHANGED 尺寸错乱！
+            max_leave_x = max(self._handover_home.x(), sr.right() - self._win_w_px + self._pad_x_px)
+            nx = min(max_leave_x, self.x() + 14)
+            self.move(nx, self._handover_home.y())
+            fade = max(0.0, 1.0 - max(0, self._handover_tick - 14) / 20.0)
+            self.setWindowOpacity(fade)
             px = self._partner_win.x()
             if px < partner_home_x:
                 self._partner_win.move(min(partner_home_x, px + 9), partner_y)
             if self._handover_tick >= 36:
                 self.pet_name = self._handover_next_pet
-                self.store.data["active_pet"] = self.pet_name
-                self.store.save()
+                self._fun_bag.clear()
+                self.setWindowOpacity(1.0)
+                if self.width() != self._win_w_px or self.height() != self._win_h_px:
+                    self.resize(self._win_w_px, self._win_h_px)
                 self.move(self._handover_home)
+                if self._persist_config:
+                    self.store.data["active_pet"] = self.pet_name
+                    self.store.data["pos_x"] = self.x()
+                    self.store.data["pos_y"] = self.y()
+                    self.store.save()
                 self._partner_win.close()
                 self._partner_win.deleteLater()
                 self._partner_win = None
+                self._refresh_tray_menu()
+                _ensure_win32_topmost(self)
                 self.play_action("06_02", state="fun", duration=2.4, flip_x=False, play_sound=True, max_sound_sec=2.2)
 
     # ---------- 动画帧渲染 ----------
@@ -2651,10 +2804,11 @@ class MeoMinimalPetWindow(QWidget):
                     # 90% 揪后脖颈拎起，10% 彩蛋钻塑料袋被拎起（全带真实原声！）
                     drag_act = "14" if random.random() < 0.12 and self.assets.has_action(self.pet_name, "14") else "14_03"
                     self.play_action(drag_act, state="drag", flip_x=False, play_sound=True, max_sound_sec=2.6)
-                new_pos = event.globalPos() - self._drag_offset
-                self.move(new_pos)
+                raw_pos = event.globalPos() - self._drag_offset
+                cx, cy = self._clamp_pos(raw_pos.x(), raw_pos.y())
+                self.move(cx, cy)
                 now = time.monotonic()
-                self._drag_history.append((now, new_pos.x(), new_pos.y()))
+                self._drag_history.append((now, cx, cy))
                 self._drag_history = [item for item in self._drag_history if now - item[0] <= 0.18]
             return
 
@@ -2705,12 +2859,15 @@ class MeoMinimalPetWindow(QWidget):
                 if self.y() < self._floor_y() - 6 or abs(self.vx) > 2.5 or self.vy < -2.0:
                     self.play_action("14_03", state="fall", flip_x=(self.vx > 0), play_sound=False)
                 else:
-                    self.move(self.x(), self._floor_y())
+                    cx, cy = self._clamp_pos(self.x(), self._floor_y())
+                    self.move(cx, cy)
                     self._clear_motion()
                     self.play_action("08_02", state="idle", duration=2.0, flip_x=False, play_sound=False)
-                self.store.data["pos_x"] = self.x()
-                self.store.data["pos_y"] = self.y()
-                self.store.save()
+                if self._persist_config:
+                    sx, sy = self._clamp_pos(self.x(), self.y())
+                    self.store.data["pos_x"] = sx
+                    self.store.data["pos_y"] = sy
+                    self.store.save()
 
     def leaveEvent(self, _event) -> None:
         self._pet_last_x = None
@@ -2724,21 +2881,31 @@ class MeoMinimalPetWindow(QWidget):
 
     def _setup_tray(self) -> None:
         self.tray = QSystemTrayIcon(self)
+        self._tray_menu: QMenu | None = None
         icon_path = Path(REAL_PROJECT_DIR) / "web_demo" / "assets" / "meomeo.ico"
         if icon_path.is_file():
             self.tray.setIcon(QIcon(str(icon_path)))
         else:
             self.tray.setIcon(QIcon(self.assets.get_portrait(self.pet_name)))
         self.tray.setToolTip("MeoMeo 真猫桌宠（30帧动画＋原声）")
-        self.tray.setContextMenu(self._build_menu())
+        self._refresh_tray_menu()
         self.tray.activated.connect(self._on_tray_activated)
         self.tray.show()
 
+    def _refresh_tray_menu(self) -> None:
+        """重建并绑定托盘右键菜单，确保切猫、新增动作、改开关后托盘与桌面右键完全同步！"""
+        if not hasattr(self, "tray"):
+            return
+        old_menu = self._tray_menu
+        new_menu = self._build_menu()
+        self._tray_menu = new_menu
+        self.tray.setContextMenu(new_menu)
+        if old_menu is not None and old_menu is not new_menu:
+            old_menu.deleteLater()
+
     def _on_tray_activated(self, reason) -> None:
         if reason == QSystemTrayIcon.DoubleClick:
-            self.show()
-            self.raise_()
-            self.trigger_random_fun()
+            self.recall_to_center()
 
     def _build_menu(self) -> QMenu:
         self._reload_if_assets_changed()
@@ -2908,7 +3075,8 @@ class MeoMinimalPetWindow(QWidget):
 
         menu.addSeparator()
 
-        # 5. 双猫真动画交接（若存在第 2 只真动画猫）+ 导入第 2 只猫 + 打开制作器
+        # 5. 召回 ＋ 双猫真动画交接（若存在第 2 只真动画猫）+ 导入第 2 只猫 + 打开制作器
+        menu.addAction("📍 召回猫猫到桌面中间", self.recall_to_center)
         pets = self.assets.list_pets()
         if len(pets) >= 2:
             menu.addAction("🔄 双猫同屏交接班", lambda: self.trigger_real_handover())
@@ -2920,8 +3088,15 @@ class MeoMinimalPetWindow(QWidget):
         return menu
 
     def _trigger_named_action(self, action_id: str) -> None:
+        self._cancel_handover()
         self._clear_motion()
+        self._enforce_geometry_bounds()
+        self._manual_action_until = time.monotonic() + 4.0
         if action_id == "28_03":
+            # 仅当前猫真的具备 28_03 侧边爬墙动画时才爬墙，防止无爬墙动作的猫空滑上墙再掉落！
+            if not self.assets.has_action(self.pet_name, "28_03"):
+                self.play_action("24", state="fun", duration=2.4, flip_x=False, play_sound=True, max_sound_sec=2.2)
+                return
             sr = self._screen_rect()
             self.move(sr.left() - self._pad_x_px - int(self._sprite_size_px * 0.12), self._floor_y())
             self.play_action("28_03", state="climb_left", duration=4.0, flip_x=False, play_sound=True)
@@ -2939,32 +3114,43 @@ class MeoMinimalPetWindow(QWidget):
 
     def _toggle_sound(self, checked: bool) -> None:
         self.store.data["sound_enabled"] = checked
-        self.store.save()
+        if self._persist_config:
+            self.store.save()
         if not checked:
             self.sound.stop()
             self._typing_sound_playing = False
+        self._refresh_tray_menu()
 
     def _set_volume(self, level: str) -> None:
         self.store.data["volume_level"] = level
-        self.store.save()
+        if self._persist_config:
+            self.store.save()
         self.sound.play_action(self.pet_name, "24", max_seconds=1.5, force=True)
+        self._refresh_tray_menu()
 
     def _toggle_keyboard_sync(self, checked: bool) -> None:
         self.store.data["keyboard_sync"] = checked
-        self.store.save()
+        if self._persist_config:
+            self.store.save()
         if not checked and self.state == "typing":
             self.sound.stop()
             self._typing_sound_playing = False
             self.play_action("08_02", state="idle", play_sound=False)
+        self._refresh_tray_menu()
 
     def _toggle_mouse_sync(self, checked: bool) -> None:
         self.store.data["mouse_sync"] = checked
-        self.store.save()
+        if self._persist_config:
+            self.store.save()
         if not checked and self.state == "mouse_use":
             self.play_action("08_02", state="idle", play_sound=False)
+        self._refresh_tray_menu()
 
     def _trigger_mouse_demo(self) -> None:
+        self._cancel_handover()
         self._clear_motion()
+        self._enforce_geometry_bounds()
+        self._manual_action_until = 0.0
         now = time.monotonic()
         self._last_mouse_active_at = now
         self._mouse_demo_until = now + 8.0
@@ -2973,15 +3159,19 @@ class MeoMinimalPetWindow(QWidget):
 
     def _toggle_roam(self, checked: bool) -> None:
         self.store.data["roam_enabled"] = checked
-        self.store.save()
+        if self._persist_config:
+            self.store.save()
         if not checked and self.state in ("walk", "run", "stalk"):
             self._clear_motion()
             self.play_action("08_02", state="idle", play_sound=False)
+        self._refresh_tray_menu()
 
     def _set_scale(self, pct: int) -> None:
         self.store.data["scale_percent"] = pct
-        self.store.save()
+        if self._persist_config:
+            self.store.save()
         self._apply_size(initial=False)
+        self._refresh_tray_menu()
 
     def _import_second_pet_dialog(self) -> None:
         choice = QMessageBox.question(
@@ -3005,6 +3195,7 @@ class MeoMinimalPetWindow(QWidget):
         success, msg = import_second_real_pet(src, self.assets.img_root, name.strip())
         if success:
             self.assets.reload()
+            self._refresh_tray_menu()
             QMessageBox.information(self, "导入成功", msg + "\n\n现在右键点「🔄 双猫同屏交接班」就能看它们同屏交接啦！")
         else:
             QMessageBox.warning(self, "导入失败", msg)
@@ -3038,12 +3229,12 @@ class MeoMinimalPetWindow(QWidget):
 
     def _quit_app(self) -> None:
         self.sound.stop()
+        self._cancel_handover()
         if self._persist_config:
-            self.store.data["pos_x"] = self.x()
-            self.store.data["pos_y"] = self.y()
+            sx, sy = self._clamp_pos(self.x(), self.y())
+            self.store.data["pos_x"] = sx
+            self.store.data["pos_y"] = sy
             self.store.save()
-        if self._partner_win is not None:
-            self._partner_win.close()
         self.tray.hide()
         QApplication.quit()
 
@@ -3057,6 +3248,12 @@ def run_fun_pet(project_dir: str | None = None, smoke_test: bool = False) -> int
     log_dir = Path(target_dir) / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     log_file = log_dir / "玩趣桌宠运行日志.txt"
+    if not smoke_test:
+        try:
+            # 写入真实运行进程 PID（穿透 .venv shim 外壳），方便重启/防双实例精准清理
+            (Path(target_dir) / ".fun_pet.pid").write_text(str(os.getpid()), encoding="utf-8")
+        except OSError:
+            pass
     try:
         app = QApplication.instance() or QApplication(sys.argv)
         app.setQuitOnLastWindowClosed(False)
@@ -3067,6 +3264,7 @@ def run_fun_pet(project_dir: str | None = None, smoke_test: bool = False) -> int
         )
         pet.show()
         pet.raise_()
+        _ensure_win32_topmost(pet)
         actions_cnt = len(pet.assets.list_actions(pet.pet_name))
         sounds_cnt = len(pet.assets._sound_index.get(pet.pet_name, {}))
         log_file.write_text(
@@ -3077,12 +3275,14 @@ def run_fun_pet(project_dir: str | None = None, smoke_test: bool = False) -> int
         )
         if smoke_test:
             def _finish_smoke() -> None:
+                check_pet = "MiaoMiao" if "MiaoMiao" in pet.assets.list_pets() else pet.pet_name
                 ok = (
                     pet.isVisible()
-                    and len(pet.assets.get_frames(pet.pet_name, "21", False)) == 30
-                    and len(pet.assets.get_frames(pet.pet_name, "28_03", False)) == 30
-                    and pet.assets.get_sound_path(pet.pet_name, "21") is not None
-                    and pet.assets.get_sound_path(pet.pet_name, "24") is not None
+                    and pet.y() <= pet._floor_y()
+                    and len(pet.assets.get_frames(check_pet, "21", False)) == 30
+                    and len(pet.assets.get_frames(check_pet, "28_03", False)) == 30
+                    and pet.assets.get_sound_path(check_pet, "21") is not None
+                    and pet.assets.get_sound_path(check_pet, "24") is not None
                 )
                 with open(log_file, "a", encoding="utf-8") as fp:
                     fp.write(f"SMOKE_TEST_OK={ok}\n")

@@ -170,6 +170,68 @@ class MinimalRealPetTests(unittest.TestCase):
         self.assertIn("saveInlineCustomAction", html)
         self.assertIn("dashscope", html)
 
+    def test_bounds_guardrail_dynamic_tray_climb_guard_and_handover_safety(self):
+        proj = str(Path(__file__).resolve().parents[1])
+        pet = mfp.MeoMinimalPetWindow(proj, persist_config=False, muted_for_test=True)
+        try:
+            sr = pet._screen_rect()
+            floor_y = pet._floor_y()
+            # 1. 强行塞进沉底越界坐标 (529, 973) ＋ 异 DPI 异常尺寸，每帧护栏必须立刻拉回可见地面！
+            pet.resize(370, 285)
+            pet.move(529, floor_y + 160)
+            pet._on_physics_tick()
+            self.assertEqual((pet.width(), pet.height()), (pet._win_w_px, pet._win_h_px))
+            self.assertLessEqual(pet.y(), floor_y)
+
+            # 2. 奶牛小咪不具备 28_03 侧边爬墙：触发 28_03 不应进入 climb_left/fall，且托盘菜单刷新后不出现爬墙项
+            pet.pet_name = "奶牛小咪"
+            pet._refresh_tray_menu()
+            pet._trigger_named_action("28_03")
+            self.assertNotIn(pet.state, ("climb_left", "climb_right", "fall"))
+            self.assertLessEqual(pet.y(), floor_y)
+            tray_menu = pet.tray.contextMenu()
+            self.assertIsNotNone(tray_menu)
+            self.assertTrue(any("召回" in a.text() for a in tray_menu.actions()))
+
+            # 3. 交接班退场必须严格锁在主屏范围内（不跨过右边界闯入 125% 副屏），且结束后恢复满不透明度并刷新托盘菜单
+            pet.pet_name = "MiaoMiao"
+            pet.move(sr.right() - pet._win_w_px + pet._pad_x_px, floor_y)
+            pet.trigger_real_handover("奶牛小咪")
+            self.assertIsNotNone(pet._partner_win)
+            max_seen_x = pet.x()
+            for _ in range(220):
+                if pet.state != "handover":
+                    break
+                pet._step_handover()
+                max_seen_x = max(max_seen_x, pet.x())
+            self.assertEqual(pet.pet_name, "奶牛小咪")
+            self.assertIsNone(pet._partner_win)
+            self.assertAlmostEqual(pet.windowOpacity(), 1.0, places=2)
+            self.assertLessEqual(max_seen_x, sr.right() - pet._win_w_px + pet._pad_x_px)
+
+            # 4. 召回按钮应打断交接、清理伴侣窗并把猫拉回主屏底部正中
+            pet.trigger_real_handover("MiaoMiao")
+            self.assertIsNotNone(pet._partner_win)
+            pet.recall_to_center()
+            self.assertIsNone(pet._partner_win)
+            self.assertEqual(pet.y(), floor_y)
+            self.assertAlmostEqual(pet.windowOpacity(), 1.0, places=2)
+
+            # 5. 手动点出的「任务栏小跑 17_04 / 潜行摇摆 16」在表演期间不应被鼠标挪动秒抢断成 mouse_use
+            pet.pet_name = "MiaoMiao"
+            pet.key_poller.poll_pressed_vks = lambda: []
+            pet.mouse_poller.poll = lambda _sr: (0.4, 0.4, 40.0, False, False, False, False)
+            for aid, expect_state in (("17_04", "run"), ("16", "stalk"), ("15_03", "walk")):
+                pet._trigger_named_action(aid)
+                self.assertEqual(pet.state, expect_state)
+                pet._on_key_poll()
+                self.assertEqual(pet.state, expect_state, f"手动动作 {aid} 不应被鼠标同步秒打断")
+        finally:
+            pet.sound.stop()
+            pet._cancel_handover()
+            pet.tray.hide()
+            pet.close()
+
 
 if __name__ == "__main__":
     unittest.main()
